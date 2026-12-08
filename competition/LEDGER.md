@@ -21,7 +21,7 @@ span: 728 single-tensor AdamWBF16 launches.
 |---|---|---|---|---|
 | 1 | AdamWBF16 multi-tensor launch on sm_90 | `halo/optimizers/adamw_bf16.py` | committed (5f73f8ce); tests pass on H200:2; one launch +3.6% at 4096x1, `compare.py run` pending | sections below |
 | 2 | Chunked head loss with Liger off | `halo/trainers/sft.py` (sensitive path) | proposed, awaiting approval | memory only: 16384x1 peaks at 111.8 of 141 GiB |
-| 3 | Muse Glimmer norms on torch's fused `F.rms_norm` | `halo/models/families/muse_glimmer.py` | committed; GPU test passes on H200; row not yet profiled | section below |
+| 3 | Muse Glimmer norms on torch's fused `F.rms_norm` | `halo/models/families/muse_glimmer.py` | committed; GPU test passes on H200; one launch +13.0% over base at 4k (#1 and #3), compare.py run pending | sections below |
 | 5 | q/k scale and RoPE in one kernel; a single-pass norm kernel | not started | open | 533 ms of elementwise kernels per 4096x1 step |
 | 4 | LoRA dropout | none | dropped | its masks come from the RNG, so changing it changes what is trained |
 
@@ -71,3 +71,15 @@ can land one bf16 step away. The error against fp64 is equal to four digits on e
 Also run: ruff, `tests/cpu/models/test_muse_glimmer_norm_patches.py`, `tests/cpu/models/test_muse_glimmer_support.py`
 (28 of 29 on a GPU host; `test_tp2_on_the_toolkit_plan_reproduces_the_unsharded_composite` fails there with the patch
 off too, a cuda/cpu device mix in the test, and passes on a CPU-only host), `scripts/docs/check_links.sh`.
+
+## #1 and #3 on the row (2026-12-09)
+
+One `compare.py measure` launch each, from a clean clone of `b7cb27e1` (`--tag head-b7cb27e1`); single launches, not results.
+
+| Point | Base | #1 | #1 and #3 | Peak allocated | Step-1 loss | Step-25 loss | Batch digests |
+|---|---:|---:|---:|---:|---:|---:|---|
+| 4096x1 | 2,376 tok/s | 2,462 | 2,685 | 71.2 GiB, as base | 1.06877 (base 1.06814) | 0.85671 (base 0.85500) | b9797a68, as base |
+| 16384x1 | not measured | not measured | 2,721 | 111.8 GiB | 0.88282 | 0.96109 | 74e1ec68 |
+
+The step-1 loss moves 0.06% from the base's, from the norms' one-rounding differences; whether that sits inside the
+kit's step-1 band needs the base's repeats, which `compare.py run` takes.
