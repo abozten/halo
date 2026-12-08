@@ -19,14 +19,34 @@ span: 728 single-tensor AdamWBF16 launches.
 
 | # | Change | Files | Status | Evidence |
 |---|---|---|---|---|
-| 1 | AdamWBF16 multi-tensor launch on sm_90 | `halo/optimizers/adamw_bf16.py` | committed, not yet verified on H200 | the 237 ms optimizer span above |
+| 1 | AdamWBF16 multi-tensor launch on sm_90 | `halo/optimizers/adamw_bf16.py` | committed (5f73f8ce); tests pass on H200:2; one launch +3.6% at 4096x1, `compare.py run` pending | sections below |
 | 2 | Chunked head loss with Liger off | `halo/trainers/sft.py` (sensitive path) | proposed, awaiting approval | memory only: 16384x1 peaks at 111.8 of 141 GiB |
 | 3 | Fused sandwich norms, q/k norm and scale, RoPE | not started | open | 533 ms of elementwise kernels per 4096x1 step |
 | 4 | LoRA dropout | none | dropped | its masks come from the RNG, so changing it changes what is trained |
 
-## To verify for #1
+## #1 on H200:2 (2026-12-08)
 
-- `torchrun --nproc_per_node=2 tests/gpu/optimizers/test_adamw_bf16_fused.py` on H200:2: the fused launch matches
-  one tensor per launch bit for bit.
-- `pytest tests/cpu/optimizers/test_adamw_bf16_fused_launch.py` in the image.
-- The optimizer span in a new 4096x1 profile, then `compare.py run` at 1k to 16k.
+- `tests/gpu/optimizers/test_adamw_bf16_fused.py` (torchrun, 2 GPUs): pass. The fused launch matches one tensor per
+  launch bit for bit, and FSDP2 shards, resume and the device step skip all match too.
+- `tests/gpu/optimizers/test_adamw_bf16.py`: pass. `pytest tests/cpu/optimizers/test_adamw_bf16_fused_launch.py
+  tests/cpu/optimizers/test_device_step_skip.py`: 54 passed.
+- The test's own timings on H200, fused against one tensor per launch (GPU ms per step): Qwen3-8B shards at FSDP8,
+  4.00 against 4.69; at FSDP64, 0.60 against 1.53; 180 layers at FSDP32, 4.41 against 69.3 (host-bound). Host ms
+  per step for 400 parameters: 4.28 against 12.76.
+
+## #1 on the row, 4096x1, one launch per side (2026-12-08)
+
+| | Base 70cd62be | Head 5f73f8ce |
+|---|---:|---:|
+| Tokens/s/GPU (`compare.py measure`) | 2,376 | 2,462 |
+| Peak allocated | 71.2 GiB | 71.2 GiB |
+| Step-1 loss | 1.06814 | 1.06814 |
+| Batch digests | b9797a68 | b9797a68 |
+| Step 25 loss | 0.85500 | 0.86147 |
+| Profiled step | 1,979 ms | 1,750 ms |
+| `Optimizer.step` span, launches, GPU busy | 237 ms, 728, 13.2 ms | 17.7 ms, 3, 1.5 ms |
+
+The profiler's per-launch cost exaggerates the gap: unprofiled, the step falls from 1.724 s to 1.664 s (60 ms), not
+the 229 ms the profiled steps show. The step-25 losses differ by 0.8%, which falls inside the kit's bf16 run-to-run
+bands (`judging.py`), as the bit-identical optimizer leaves only kernel nondeterminism. Next: `compare.py run` at
+three repeats over 1k to 16k; the gain should be largest at 1k and 2k, where the step is shortest.

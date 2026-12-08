@@ -1,14 +1,17 @@
 """Measure and profile the muse-glimmer-30b-sft-lora-1gpu reference row on one Modal H200, from this checkout.
 
 modal run competition/modal_profile.py --points 4096x1,16384x1
+
+HALO_CHECKOUT names another tree to upload, such as a clean clone, as the live .git changes under other tools.
 """
 
+import os
 from pathlib import Path
 
 import modal
 
 ROW = "muse-glimmer-30b-sft-lora-1gpu"
-CHECKOUT = Path(__file__).resolve().parents[1]
+CHECKOUT = Path(os.environ.get("HALO_CHECKOUT") or Path(__file__).resolve().parents[1])
 SRC = "/src"
 VOL = "/mnt/halo"
 
@@ -47,7 +50,6 @@ def _sh(cmd: list[str], log: Path, env: dict | None = None) -> int:
 
 @app.function(image=image, gpu="H200", volumes={VOL: volume}, timeout=3 * 3600)
 def profile(points: str, tag: str) -> str:
-    import os
     import subprocess
 
     for d in ("hf/datasets", "tmp", "reference"):
