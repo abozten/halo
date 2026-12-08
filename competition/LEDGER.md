@@ -21,7 +21,8 @@ span: 728 single-tensor AdamWBF16 launches.
 |---|---|---|---|---|
 | 1 | AdamWBF16 multi-tensor launch on sm_90 | `halo/optimizers/adamw_bf16.py` | committed (5f73f8ce); tests pass on H200:2; one launch +3.6% at 4096x1, `compare.py run` pending | sections below |
 | 2 | Chunked head loss with Liger off | `halo/trainers/sft.py` (sensitive path) | proposed, awaiting approval | memory only: 16384x1 peaks at 111.8 of 141 GiB |
-| 3 | Fused sandwich norms, q/k norm and scale, RoPE | not started | open | 533 ms of elementwise kernels per 4096x1 step |
+| 3 | Muse Glimmer norms on torch's fused `F.rms_norm` | `halo/models/families/muse_glimmer.py` | committed; GPU test passes on H200; row not yet profiled | section below |
+| 5 | q/k scale and RoPE in one kernel; a single-pass norm kernel | not started | open | 533 ms of elementwise kernels per 4096x1 step |
 | 4 | LoRA dropout | none | dropped | its masks come from the RNG, so changing it changes what is trained |
 
 ## #1 on H200:2 (2026-12-08)
@@ -50,3 +51,23 @@ The profiler's per-launch cost exaggerates the gap: unprofiled, the step falls f
 the 229 ms the profiled steps show. The step-25 losses differ by 0.8%, which falls inside the kit's bf16 run-to-run
 bands (`judging.py`), as the bit-identical optimizer leaves only kernel nondeterminism. Next: `compare.py run` at
 three repeats over 1k to 16k; the gain should be largest at 1k and 2k, where the step is shortest.
+
+## #3 on H200 (2026-12-09)
+
+`tests/gpu/models/test_muse_glimmer_norms.py`, at width 6656 in bf16, 4,096 tokens, forward and backward:
+
+| Norm | Upstream | `F.rms_norm` | Output differs from upstream | Error against fp64, both sides |
+|---|---:|---:|---:|---:|
+| Centered, weight frozen | 1.166 ms | 0.495 ms | 3.9e-6 of elements | 1.660e-3 |
+| Centered, weight trained | 1.290 ms | 0.559 ms | 4.0e-6 | 1.660e-3 |
+| q norm (head_dim 128) | 0.733 ms | 0.320 ms | 0 | 1.662e-3 |
+| Final norm (scaled) | 1.279 ms | 0.556 ms | 4.1e-6 | 1.660e-3 |
+
+Not bit-identical: both round an fp32 result once, but sum in different orders, so an element at a rounding midpoint
+can land one bf16 step away. The error against fp64 is equal to four digits on every output and gradient.
+`torch.compile` ran the centered norm in 0.218 ms but skipped the rounding between the q norm and its x3.87, changing
+26% of q's values, so it was not used.
+
+Also run: ruff, `tests/cpu/models/test_muse_glimmer_norm_patches.py`, `tests/cpu/models/test_muse_glimmer_support.py`
+(28 of 29 on a GPU host; `test_tp2_on_the_toolkit_plan_reproduces_the_unsharded_composite` fails there with the patch
+off too, a cuda/cpu device mix in the test, and passes on a CPU-only host), `scripts/docs/check_links.sh`.
