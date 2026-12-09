@@ -11,6 +11,7 @@ from pathlib import Path
 import modal
 
 ROW = "muse-glimmer-30b-sft-lora-1gpu"
+BASE = "70cd62be9e925056afac9b8fa005bb72573079f8"  # base_commit in competition/submission.yaml
 CHECKOUT = Path(os.environ.get("HALO_CHECKOUT") or Path(__file__).resolve().parents[1])
 SRC = "/src"
 VOL = "/mnt/halo"
@@ -49,8 +50,10 @@ def _sh(cmd: list[str], log: Path, env: dict | None = None) -> int:
 
 
 @app.function(image=image, gpu="H200", volumes={VOL: volume}, timeout=3 * 3600)
-def profile(points: str, tag: str) -> str:
+def profile(points: str, tag: str, env: str = "") -> str:
     import subprocess
+
+    os.environ.update(kv.split("=", 1) for kv in env.split(",") if kv)
 
     for d in ("hf/datasets", "tmp", "reference"):
         Path(VOL, d).mkdir(parents=True, exist_ok=True)
@@ -91,6 +94,28 @@ def profile(points: str, tag: str) -> str:
     return text
 
 
+@app.function(image=image, gpu="H200", volumes={VOL: volume}, timeout=8 * 3600)
+def compare_run(points: str, repeats: int, tag: str) -> str:
+    """`compare.py run` of the base commit and this checkout, interleaved, on one H200."""
+    for d in ("hf/datasets", "tmp", "reference"):
+        Path(VOL, d).mkdir(parents=True, exist_ok=True)
+    out = Path(VOL, "compare", tag)
+    compare = ["python", "scripts/benchmarks/reference/compare.py"]
+    _sh(["python", "-c", "from huggingface_hub import snapshot_download as d; "
+         "d('meta-models/Muse-Glimmer-30B', revision='1297fd7dfeac4598948a5d15886968435c81c2b7')"], out / "download.log")
+    volume.commit()
+    rc = _sh([*compare, "run", ROW, "--base", BASE, "--repeats", str(repeats), "--points", points, "--out", str(out / "results")],
+             out / "run.log")
+    _sh([*compare, "report", str(out / "results")], out / "report.log")
+    volume.commit()
+    return f"rc={rc}\n" + (out / "report.log").read_text()[-6000:]
+
+
+@app.local_entrypoint()
+def compare(points: str = "1024x1,2048x1,4096x1,8192x1,16384x1", repeats: int = 3, tag: str = "compare"):
+    print(compare_run.remote(points, repeats, tag))
+
+
 @app.function(image=image, gpu="H200", timeout=1800)
 def gpu_test(path: str) -> str:
     import subprocess
@@ -105,6 +130,6 @@ def test(path: str = "tests/gpu/models/test_muse_glimmer_norms.py"):
 
 
 @app.local_entrypoint()
-def main(points: str = "4096x1,16384x1", tag: str = "base"):
-    text = profile.remote(points, tag)
+def main(points: str = "4096x1,16384x1", tag: str = "base", env: str = ""):
+    text = profile.remote(points, tag, env)
     print(text)
