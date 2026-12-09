@@ -1,4 +1,4 @@
-"""Muse Glimmer's norms on torch's fused ``F.rms_norm``. Upstream's centered sandwich norm and its RMS norm compute in
+"""Muse Glimmer's norms on fused kernels: the centered norm on Triton, the others on torch's ``F.rms_norm``. Upstream's centered sandwich norm and its RMS norm compute in
 fp32 through a chain of fp32 temporaries and round once; the fused kernel computes the same in one launch a direction.
 ``HALO_MUSE_GLIMMER_NATIVE_NORMS=0`` leaves upstream's forwards."""
 
@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
+from halo.kernels.gated_residual import grouped_rms_norm
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
@@ -16,9 +17,9 @@ UPSTREAM_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerRMSNorm.forward
 
 
 def _centered_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
-    """``x · rsqrt(mean(x²) + eps) · (1 + w)`` in fp32, rounded once to ``x``'s dtype. A bf16 input beside the fp32
-    weight would leave torch's fused path, so the input goes in as fp32."""
-    return F.rms_norm(x.float(), (x.shape[-1],), 1.0 + self.weight.float(), self.eps).type_as(x)
+    """``x · rsqrt(mean(x²) + eps) · (1 + w)`` in fp32, rounded once to ``x``'s dtype, in one Triton launch a direction
+    with no fp32 copy of ``x`` or the weight (``grouped_rms_norm`` with one stream)."""
+    return grouped_rms_norm(x.reshape(-1, x.shape[-1]), self.weight, self.eps, 1).view(x.shape)
 
 
 def _norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

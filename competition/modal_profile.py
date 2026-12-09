@@ -91,6 +91,19 @@ def profile(points: str, tag: str) -> str:
     return text
 
 
+@app.function(image=image, gpu="H200", timeout=1800)
+def gpu_test(path: str) -> str:
+    import subprocess
+
+    r = subprocess.run(["python", path], cwd=SRC, capture_output=True, text=True)
+    return f"rc={r.returncode}\n{r.stdout[-6000:]}\n{r.stderr[-6000:]}"
+
+
+@app.local_entrypoint()
+def test(path: str = "tests/gpu/models/test_muse_glimmer_norms.py"):
+    print(gpu_test.remote(path))
+
+
 @app.local_entrypoint()
 def main(points: str = "4096x1,16384x1", tag: str = "base"):
     text = profile.remote(points, tag)

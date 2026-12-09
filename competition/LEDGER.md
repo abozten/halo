@@ -22,6 +22,7 @@ span: 728 single-tensor AdamWBF16 launches.
 | 1 | AdamWBF16 multi-tensor launch on sm_90 | `halo/optimizers/adamw_bf16.py` | committed (5f73f8ce); tests pass on H200:2; one launch +3.6% at 4096x1, `compare.py run` pending | sections below |
 | 2 | Chunked head loss with Liger off | `halo/trainers/sft.py` (sensitive path) | proposed, awaiting approval | memory only: 16384x1 peaks at 111.8 of 141 GiB |
 | 3 | Muse Glimmer norms on torch's fused `F.rms_norm` | `halo/models/families/muse_glimmer.py` | committed; GPU test passes on H200; one launch +13.0% over base at 4k (#1 and #3), compare.py run pending | sections below |
+| 6 | Centered norm on Halo's Triton `grouped_rms_norm`, with no fp32 copies of the input or weight | `halo/models/families/muse_glimmer.py`, `competition/modal_profile.py` | committed; GPU test passes on H200; one launch 2,871 tok/s at 4k | section below |
 | 5 | q/k scale and RoPE in one kernel; a single-pass norm kernel | not started | open | 533 ms of elementwise kernels per 4096x1 step |
 | 4 | LoRA dropout | none | dropped | its masks come from the RNG, so changing it changes what is trained |
 
@@ -83,3 +84,17 @@ One `compare.py measure` launch each, from a clean clone of `b7cb27e1` (`--tag h
 
 The step-1 loss moves 0.06% from the base's, from the norms' one-rounding differences; whether that sits inside the
 kit's step-1 band needs the base's repeats, which `compare.py run` takes.
+
+## #6 on the row (2026-12-09)
+
+`_centered_norm_forward` calls `grouped_rms_norm` with one stream: `x * rstd * (1 + w)` in fp32, one rounding, no
+`x.float()`, `1 + w` or `type_as` copies. `tests/gpu/models/test_muse_glimmer_norms.py` passes on an H200 (run it with
+`modal run competition/modal_profile.py::test`).
+
+| Centered norm, forward and backward | F.rms_norm (#3) | #6 | Elements differing | Error vs fp64 |
+|---|---:|---:|---:|---:|
+| Weight frozen | 1.170 ms | 0.181 ms | at most 1.3e-5 | equal to upstream's |
+| Weight trained | 1.295 ms | 0.532 ms | at most 1.3e-5 | equal to upstream's |
+
+One `modal_profile.py::main` launch (`--tag fused-norm`) at 4096x1: 2,871 tok/s against 2,685 with #1 and #3, peak
+71.2 GiB as before. A single launch, not a result; the 2,685 came from another session.
