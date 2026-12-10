@@ -25,7 +25,7 @@ span: 728 single-tensor AdamWBF16 launches.
 | 6 | Centered norm on Halo's Triton `grouped_rms_norm`, with no fp32 copies of the input or weight | `halo/models/families/muse_glimmer.py`, `competition/modal_profile.py` | committed; GPU test passes on H200; one launch 2,871 tok/s at 4k | section below |
 | 7 | LoRA scale and add as `addmm_(alpha=scaling)` on the B GEMM | none | dropped | 1.246 ms against peft's 1.220 ms forward and backward at 4096x6656, rank 64; error vs fp64 equal |
 | 8 | Selective recompute: the last layers that fit keep their frozen-weight GEMM outputs, so the recompute skips them; `gradient_checkpointing: true` stays | `halo/models/families/muse_glimmer.py`, `competition/modal_profile.py` (env pass-through) | committed; GPU test passes on H200; `compare.py run` 3 repeats, 1k to 16k at batch 1: +24.1% geomean vs base 70cd62be, 1k slower (`halo-runs:compare/sel-vs-base-1k-16k-b`) | section below |
-| 5 | q/k scale and RoPE in one kernel; a single-pass norm kernel | not started | open | 533 ms of elementwise kernels per 4096x1 step |
+| 5 | q/k norm, q scale and RoPE in one Triton kernel a direction (`HALO_MUSE_GLIMMER_FUSED_QK=0` leaves upstream) | `halo/kernels/qk_norm_rope.py`, `halo/models/families/muse_glimmer.py`, `tests/gpu/models/test_muse_glimmer_qk_norm_rope.py` | uncommitted; GPU test and selective-recompute test pass on H200; one launch +1.2% at 4k (3,738 vs 3,693) | section below |
 | 4 | LoRA dropout | none | dropped | its masks come from the RNG, so changing it changes what is trained |
 
 ## #1 on H200:2 (2026-12-08)
@@ -135,3 +135,17 @@ recomputed once fewer (14 to 12 on the toy, 9 to 7 on a real layer's MLP), the l
 | 16k | 2,426.1 | 3,005.9 | 1.239 | 111.8 | 126.9 |
 
 Geometric mean 1.241 (+24.1%). All loss, digest and order checks ok. This is the whole stack (earlier norm and optimizer work plus #8) against base, not #8 alone. The 1k point is slower than base and unexplained; not yet isolated (try `HALO_MUSE_GLIMMER_SAVE_LAYERS=0` at 1k). 32k and the largest-batch points are not measured, so there is no result block yet.
+
+## #5 q/k norm, scale and RoPE (2026-12-10)
+
+`qk_norm_rope` replaces upstream's norm, `* qk_scale_factor` and `apply_rotary_pos_emb` for q and k with one launch each
+way. The forward rounds to bf16 after the norm, the scale, each RoPE product and their sum, through an opaque PTX
+`cvt` (Triton's own `.to(bf16).to(f32)` was folded into an fma and changed 23% of elements by a bf16 step). NoPE layers,
+a cache, a non-bf16 dtype and a rotary width other than `head_dim` take upstream's forward.
+
+`tests/gpu/models/test_muse_glimmer_qk_norm_rope.py` on an H200 (4096 tokens, 32 heads, head_dim 128): output differs from
+upstream in 2.6e-6 of elements (one bf16 step, from the norm's sum order); error against fp64 is 3.400e-3 on both sides
+for q and 2.897e-3 for k; the input gradient's is 1.66e-3 against upstream's 3.39e-3 (upstream rounds each backward op);
+1.472 ms to 0.262 ms forward and backward. One `modal_profile.py::main` launch (`--tag fused-qk`) at 4096x1 on top of #8:
+3,738 tok/s against 3,693, peak 95.8 GiB as before, step-1 loss 1.06825 against 1.06784. A single launch, not a result;
+the end-to-end gain is small because the elementwise time is mostly outside the q/k path.
