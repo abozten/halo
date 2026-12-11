@@ -42,7 +42,7 @@ The 1k, batch 1 point is slower than base. The 16k largest batch is the same lau
 python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1 --out /tmp/halo-measure
 ```
 
-One GPU, measured on an H200, about 1.4 minutes for one launch.
+One GPU, measured on an H200, about 2.0 minutes for one launch.
 
 ## What it builds on
 
