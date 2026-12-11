@@ -104,7 +104,8 @@ def compare_run(points: str, repeats: int, tag: str) -> str:
     _sh(["python", "-c", "from huggingface_hub import snapshot_download as d; "
          "d('meta-models/Muse-Glimmer-30B', revision='1297fd7dfeac4598948a5d15886968435c81c2b7')"], out / "download.log")
     volume.commit()
-    rc = _sh([*compare, "run", ROW, "--base", BASE, "--repeats", str(repeats), "--points", points, "--out", str(out / "results")],
+    only = ["--points", points] if points else []  # empty: the row's whole sweep
+    rc = _sh([*compare, "run", ROW, "--base", BASE, "--repeats", str(repeats), *only, "--out", str(out / "results")],
              out / "run.log")
     _sh([*compare, "report", str(out / "results")], out / "report.log")
     volume.commit()
@@ -112,7 +113,7 @@ def compare_run(points: str, repeats: int, tag: str) -> str:
 
 
 @app.local_entrypoint()
-def compare(points: str = "1024x1,2048x1,4096x1,8192x1,16384x1", repeats: int = 3, tag: str = "compare"):
+def compare(points: str = "", repeats: int = 3, tag: str = "compare"):
     print(compare_run.remote(points, repeats, tag))
 
 
