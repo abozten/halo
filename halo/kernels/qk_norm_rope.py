@@ -24,9 +24,9 @@ def _round_bf16(x):
 
 
 @triton.jit
-def _fwd_kernel(x_ptr, cos_ptr, sin_ptr, out_ptr, rstd_ptr, heads, scale, eps, HALF: tl.constexpr):
+def _fwd_kernel(x_ptr, cos_ptr, sin_ptr, out_ptr, rstd_ptr, heads, table_rows, scale, eps, HALF: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    pos = row // heads  # b * S + s: cos and sin are [B, S, D]
+    pos = (row // heads) % table_rows  # b * S + s into cos and sin's [B or 1, S, D] rows
     cols = tl.arange(0, HALF)
     x1 = tl.load(x_ptr + row * 2 * HALF + cols).to(tl.float32)
     x2 = tl.load(x_ptr + row * 2 * HALF + HALF + cols).to(tl.float32)
@@ -51,9 +51,9 @@ def _fwd_kernel(x_ptr, cos_ptr, sin_ptr, out_ptr, rstd_ptr, heads, scale, eps, H
 
 
 @triton.jit
-def _bwd_kernel(g_ptr, x_ptr, cos_ptr, sin_ptr, rstd_ptr, dx_ptr, heads, scale, HALF: tl.constexpr):
+def _bwd_kernel(g_ptr, x_ptr, cos_ptr, sin_ptr, rstd_ptr, dx_ptr, heads, table_rows, scale, HALF: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
-    pos = row // heads
+    pos = (row // heads) % table_rows
     cols = tl.arange(0, HALF)
     base = row * 2 * HALF
     g1 = tl.load(g_ptr + base + cols).to(tl.float32)
@@ -80,7 +80,9 @@ class _QkNormRope(torch.autograd.Function):
         batch, seq, heads, dim = x.shape
         out = torch.empty_like(x)
         rstd = torch.empty(batch * seq * heads, device=x.device, dtype=torch.float32)
-        _fwd_kernel[(batch * seq * heads,)](x, cos, sin, out, rstd, heads, scale, eps, HALF=dim // 2)
+        _fwd_kernel[(batch * seq * heads,)](
+            x, cos, sin, out, rstd, heads, cos.shape[0] * seq, scale, eps, HALF=dim // 2
+        )
         ctx.save_for_backward(x, cos, sin, rstd)
         ctx.scale = scale
         return out
@@ -91,12 +93,16 @@ class _QkNormRope(torch.autograd.Function):
         batch, seq, heads, dim = x.shape
         grad = grad.contiguous()
         dx = torch.empty_like(x)
-        _bwd_kernel[(batch * seq * heads,)](grad, x, cos, sin, rstd, dx, heads, ctx.scale, HALF=dim // 2)
+        _bwd_kernel[(batch * seq * heads,)](
+            grad, x, cos, sin, rstd, dx, heads, cos.shape[0] * seq, ctx.scale, HALF=dim // 2
+        )
         return dx, None, None, None, None
 
 
 def qk_norm_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, scale: float, eps: float) -> torch.Tensor:
-    """bf16 only: the kernel's roundings are bf16's. ``x`` is contiguous ``[B, S, H, D]``; ``cos`` and ``sin`` are contiguous ``[B, S, D]``, in ``x``'s dtype."""
+    """bf16 only: the kernel's roundings are bf16's. ``x`` is contiguous ``[B, S, H, D]``; ``cos`` and ``sin`` are contiguous ``[B, S, D]`` or ``[1, S, D]`` shared across the batch, in ``x``'s dtype."""
+    if cos.shape[0] not in (1, x.shape[0]) or cos.shape[1] != x.shape[1] or sin.shape != cos.shape:
+        raise ValueError(f"cos {tuple(cos.shape)} and sin {tuple(sin.shape)} do not fit x {tuple(x.shape)}")
     if x.dtype is not torch.bfloat16:
         raise ValueError(f"qk_norm_rope rounds to bfloat16, not {x.dtype}")
     return _QkNormRope.apply(x.contiguous(), cos.contiguous(), sin.contiguous(), float(scale), float(eps))

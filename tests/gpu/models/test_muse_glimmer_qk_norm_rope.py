@@ -87,11 +87,32 @@ def check_matches_upstream(scale: float) -> None:
     assert k_s < up_s, f"scale {scale}: kernel {k_s * 1e3:.3f} ms against upstream's {up_s * 1e3:.3f} ms"
 
 
+def check_shared_table_batch() -> None:
+    """A batch of 16 rows reads the one [1, S, D] table every layer shares, exactly as it reads the same table
+    expanded to [16, S, D]: an index past the table's end would fault or differ."""
+    batch, seq = 16, 1024
+    generator = torch.Generator(device=DEV).manual_seed(7)
+    x = (torch.randn(batch, seq, HEADS, HEAD_DIM, device=DEV, generator=generator) * 2).bfloat16().requires_grad_()
+    angles = torch.rand(1, seq, HEAD_DIM // 2, device=DEV, generator=generator) * 100
+    angles = torch.cat((angles, angles), dim=-1)
+    cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
+    probe = torch.randn(batch, HEADS, seq, HEAD_DIM, device=DEV, generator=generator).bfloat16()
+    shared_out, shared_grad = _run(_kernel, x, cos, sin, Q_SCALE, probe)
+    full_out, full_grad = _run(_kernel, x, cos.expand(batch, -1, -1), sin.expand(batch, -1, -1), Q_SCALE, probe)
+    torch.cuda.synchronize()
+    assert torch.equal(shared_out, full_out), "a shared table changed the output"
+    assert torch.equal(shared_grad, full_grad), "a shared table changed the gradient"
+    up_out, _ = _run(_upstream, x, cos, sin, Q_SCALE, probe)
+    differing = (shared_out != up_out).float().mean().item()
+    assert differing <= DIFFERING_FRACTION_MAX, f"batch {batch}: output differs from upstream in {differing:.2e}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_qk_norm_rope", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "q_scaled", lambda: check_matches_upstream(Q_SCALE))
     record_check(checks, "k_unscaled", lambda: check_matches_upstream(1.0))
+    record_check(checks, "shared_table_batch", check_shared_table_batch)
     return {"checks": checks}
 
 
