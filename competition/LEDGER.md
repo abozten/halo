@@ -149,3 +149,9 @@ for q and 2.897e-3 for k; the input gradient's is 1.66e-3 against upstream's 3.3
 1.472 ms to 0.262 ms forward and backward. One `modal_profile.py::main` launch (`--tag fused-qk`) at 4096x1 on top of #8:
 3,738 tok/s against 3,693, peak 95.8 GiB as before, step-1 loss 1.06825 against 1.06784. A single launch, not a result;
 the end-to-end gain is small because the elementwise time is mostly outside the q/k path.
+
+## Final `compare.py run`, head 0a481595 against base 70cd62be (2026-12-11)
+
+One Modal H200, 3 repeats a side, the row's whole sweep (`halo-runs:compare/final-0a481595`; `result.json`, `report.txt` and `run.txt` are in `competition/results/`). Geometric mean over the 9 points that fit: 1.262 (+26.2%), every check ok. 32k does not fit for either side. 1k at batch 1 is 0.863 of base.
+
+A first run, `final-99675ebd`, stopped at 1k, batch 16 on the head: `qk_norm_rope` read a shared `[1, S, D]` rotary table at row `b * S + s`, past its end for batch above 1. Fixed in 0a481595 with a modulo on the row and a shape check; `check_shared_table_batch` fails on the old kernel and passes on the new.
